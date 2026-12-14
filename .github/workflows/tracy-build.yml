@@ -1,0 +1,129 @@
+name: Tracy profiling build
+
+# Builds `vodka.exe` with the `tracy` feature and packages it with Tracy's
+# capture tools, so a frame's CPU time can be attributed to the layer's own
+# zones (`larp-tracy`). The plain release build is unaffected: without the
+# feature every zone macro compiles to nothing.
+#
+# Runs on demand, and once whenever this workflow or its helper changes, so
+# the package can be produced from a branch (`workflow_dispatch` alone is
+# offered only for workflows already on the default branch).
+
+on:
+  workflow_dispatch:
+    inputs:
+      capture_seconds:
+        description: 'Seconds the packaged capture helper records'
+        required: false
+        default: '60'
+  push:
+    paths:
+      - '.github/workflows/tracy-build.yml'
+      - 'scripts/tracy/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tracy-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The same code generation as a release build, plus the Tracy client.
+      # `--locked` holds the lock file; `tracy-client` is already in it.
+      - name: Build the profiling runtime
+        env:
+          RUSTFLAGS: '-C target-cpu=x86-64-v3'
+          TRACY_CLIENT_SYS_CXXFLAGS: '-DTRACY_NO_CALLSTACK'
+        run: |
+          cargo build --profile tracy --locked -p larp --features tracy --target x86_64-pc-windows-msvc
+          $exe = 'target/x86_64-pc-windows-msvc/tracy/vodka.exe'
+          if (-not (Test-Path $exe)) { throw "the profiling build produced no $exe" }
+          Write-Host ("built {0:N1} MB" -f ((Get-Item $exe).Length / 1MB))
+
+      # Tracy 0.14.1 is the protocol `tracy-client` 0.19 speaks (see
+      # `crates/larp-tracy/Cargo.toml`). A capture tool of another version
+      # refuses the connection, so the version is pinned, and the asset name
+      # is resolved at run time rather than guessed.
+      - name: Fetch the matching Tracy tools
+        id: tracy
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path tracy-tools | Out-Null
+          $assets = gh release view v0.14.1 --repo wolfpld/tracy --json assets `
+            --jq '.assets[].name' 2>$null
+          if (-not $assets) { throw 'could not list the assets of Tracy v0.14.1' }
+          Write-Host "assets: $($assets -join ', ')"
+          $windows = $assets | Where-Object { $_ -match '(?i)win' } | Select-Object -First 1
+          if (-not $windows) { throw "no Windows asset among: $($assets -join ', ')" }
+          gh release download v0.14.1 --repo wolfpld/tracy --pattern $windows --dir tracy-tools
+          Get-ChildItem tracy-tools | ForEach-Object { Write-Host $_.Name }
+          $archive = Join-Path 'tracy-tools' $windows
+          if ($windows -match '(?i)\.zip$') {
+            Expand-Archive -Path $archive -DestinationPath tracy-tools/extracted -Force
+            Remove-Item $archive
+          }
+          # Keep only the two tools the helper drives, wherever they sit.
+          $wanted = 'capture', 'tracy-capture', 'csvexport', 'tracy-csvexport'
+          $found = Get-ChildItem tracy-tools -Recurse -Filter *.exe |
+            Where-Object { $wanted -contains $_.BaseName }
+          if (-not $found) { throw 'the Windows asset held neither capture nor csvexport' }
+          $found | ForEach-Object {
+            Copy-Item $_.FullName (Join-Path 'tracy-tools' $_.Name) -Force
+            Write-Host "kept $($_.Name)"
+          }
+
+      - name: Assemble the package
+        env:
+          CAPTURE_SECONDS: ${{ github.event.inputs.capture_seconds || '60' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = 'vodka-tracy'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item 'target/x86_64-pc-windows-msvc/tracy/vodka.exe' $out
+          $tools = @()
+          if (Test-Path tracy-tools) {
+            $tools = Get-ChildItem tracy-tools -Filter *.exe -File
+            $tools | ForEach-Object { Copy-Item $_.FullName $out }
+          }
+          Copy-Item 'scripts/tracy/capture-profile.bat' $out
+          (Get-Content (Join-Path $out 'capture-profile.bat')) `
+            -replace '@@CAPTURE_SECONDS@@', $env:CAPTURE_SECONDS |
+            Set-Content (Join-Path $out 'capture-profile.bat')
+          Copy-Item 'scripts/tracy/README-profiling.txt' $out
+          if (-not $tools) {
+            # PowerShell here-strings must close at column 0, which would end
+            # this YAML block, so the note is appended line by line.
+            $note = @(
+              '',
+              "NOTE: Tracy's capture tools could not be downloaded when this",
+              'package was built. Get the Windows build of Tracy 0.14.1 (exactly',
+              'that version) from',
+              '  https://github.com/wolfpld/tracy/releases/tag/v0.14.1',
+              'and put capture.exe and csvexport.exe beside this file before',
+              'running capture-profile.bat.'
+            )
+            Add-Content -Path (Join-Path $out 'README-profiling.txt') -Value $note
+          }
+          Get-ChildItem $out | ForEach-Object { Write-Host $_.Name }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vodka-tracy-${{ github.sha }}
+          path: vodka-tracy/
+          if-no-files-found: error
+          retention-days: 14
